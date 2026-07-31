@@ -50,20 +50,33 @@ private:
 static volatile sig_atomic_t s_running = 1;
 static void onSigint(int) { s_running = 0; }
 
-int main()
+// Usage: mti_example [port]   e.g. mti_example /dev/ttyUSB1
+int main(int argc, char** argv)
 {
 	signal(SIGINT, onSigint);
 
 	XsControl* control = XsControl::construct();
 
-	std::cout << "Scanning for devices..." << std::endl;
 	XsPortInfo portInfo;
-	for (auto const& p : XsScanner::scanPorts())
+	if (argc > 1)
 	{
-		if (p.deviceId().isMti() || p.deviceId().isMtig())
+		std::cout << "Scanning " << argv[1] << "..." << std::endl;
+		portInfo = XsScanner::scanPort(XsString(argv[1]));	// all baudrates
+	}
+	else
+	{
+		std::cout << "Scanning for devices..." << std::endl;
+		for (auto const& p : XsScanner::scanPorts())
 		{
-			portInfo = p;
-			break;
+			if (!p.deviceId().isMti() && !p.deviceId().isMtig())
+				continue;
+
+			if (portInfo.empty())
+				portInfo = p;	// use the first one
+			else
+				std::cout << "Also found " << p.deviceId().toString().toStdString()
+						  << " @ " << p.portName().toStdString()
+						  << " (pass the port name as an argument to use it)" << std::endl;
 		}
 	}
 
