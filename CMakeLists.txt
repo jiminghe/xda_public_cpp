@@ -27,21 +27,9 @@ add_custom_target(clean_all
     COMMAND cd ${CMAKE_SOURCE_DIR}/xspublic && make clean
 )
 
-# Find project source files
-file(GLOB_RECURSE PROJECT_SOURCES 
-    "src/*.cpp"
-    "main.cpp"
-)
-
-# Find project header files
-file(GLOB_RECURSE PROJECT_HEADERS 
-    "include/*.h"
-)
-
 # Specify additional locations of header files
 include_directories(
     ${CMAKE_SOURCE_DIR}/xspublic
-    ${CMAKE_SOURCE_DIR}/include
 )
 
 # Link directories for the libraries
@@ -54,8 +42,7 @@ link_directories(
 # Add the executable
 add_executable(
     mti_example
-    ${PROJECT_SOURCES}
-    ${PROJECT_HEADERS}
+    main.cpp
 )
 
 # Make sure mti_example depends on xspublic build
