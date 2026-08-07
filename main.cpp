@@ -2,233 +2,24 @@
 // print every packet as a CSV row, stamped with a high-resolution monotonic host clock
 // (clock_gettime(CLOCK_MONOTONIC_RAW) - the Linux equivalent of mach_absolute_time()).
 
+#include "devicemonitor.h"
+#include "logger.h"
+
 #include <xscontroller/xscontrol_def.h>
-#include <xscontroller/xsdevice_def.h>
 #include <xscontroller/xsscanner.h>
-#include <xscontroller/xscallback.h>
-#include <xscontroller/xsconnectivitystate.h>
-#include <xscontroller/xsdevicestate.h>
 #include <xscommon/journaller.h>
 #include <xstypes/xsdataidentifier.h>
-#include <xstypes/xsdatapacket.h>
 #include <xstypes/xsoutputconfiguration.h>
 #include <xstypes/xsoutputconfigurationarray.h>
-#include <xstypes/xsresultvalue.h>
 #include <xstypes/xstime.h>
 
-#include <atomic>
 #include <csignal>
-#include <cstdint>
 #include <cstdlib>
-#include <ctime>
 #include <iomanip>
 #include <iostream>
-#include <sstream>
-#include <mutex>
-#include <string>
-#include <vector>
 
 // Required by xspublic
 Journaller* gJournal = 0;
-
-// High-accuracy monotonic timestamp in nanoseconds.
-static uint64_t nowNs()
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
-	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-static uint64_t s_startNs = nowNs();
-
-// Seconds since program start, for timestamping log lines.
-static double uptime()
-{
-	return (double)(nowNs() - s_startNs) / 1e9;
-}
-
-// Renders XsResultValue as "312 (Motion tracker disconnected unexpectedly)".
-static std::string resultText(XsResultValue result)
-{
-	return std::to_string((int)result) + " (" + XsResultValue_toString(result) + ")";
-}
-
-// True for the result codes that mean we lost the link to the sensor
-// (cable unplugged, port disappeared, port closed under us). Other errors are
-// logged but do not end the test; a silent link failure is caught by the
-// no-data watchdog in the main loop instead.
-static bool isConnectionError(XsResultValue result)
-{
-	switch (result)
-	{
-		case XRV_UNEXPECTED_DISCONNECT:	// 312: motion tracker disconnected unexpectedly
-		case XRV_NOFILEORPORTOPEN:		// 289: no file or serial port opened
-		case XRV_NOPORTOPEN:			// 288: no serial port opened
-		case XRV_INPUTCANNOTBEOPENED:	// 267: the i/o device cannot be opened
-			return true;
-		default:
-			return false;
-	}
-}
-
-// Counts packets/bytes and records errors/connectivity changes. All of this runs
-// on the device's own threads, so the work here stays minimal: counters are atomic
-// and log lines are queued for the main thread to print.
-class DeviceMonitor : public XsCallback
-{
-public:
-	static const char* csvHeader()
-	{
-		return "host_time,sampletimefine,roll,pitch,yaw,accx,accy,accz,"
-			   "gyrx,gyry,gyrz,magx,magy,magz,status";
-	}
-
-	uint64_t packets() const { return m_packets; }
-	uint64_t lastPacketNs() const { return m_lastPacketNs; }
-	bool disconnected() const { return m_disconnected; }
-	XsResultValue lastError() const { return (XsResultValue)m_lastError.load(); }
-
-	// Hands over everything logged since the previous call.
-	std::vector<std::string> takeLog()
-	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		std::vector<std::string> out;
-		out.swap(m_log);
-		return out;
-	}
-
-	// Hands over the CSV rows collected since the previous call.
-	std::vector<std::string> takeRows()
-	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		std::vector<std::string> out;
-		out.swap(m_rows);
-		return out;
-	}
-
-protected:
-	void onLiveDataAvailable(XsDevice*, const XsDataPacket* packet) override
-	{
-		uint64_t now = nowNs();
-		uint64_t n = m_packets.fetch_add(1, std::memory_order_relaxed) + 1;
-		m_lastPacketNs.store(now, std::memory_order_relaxed);
-
-		// Format here (cheap) but leave the printing to the main thread; fields the
-		// packet does not carry are left empty.
-		std::ostringstream row;
-		// Sub-millisecond resolution is enough to time packet arrivals.
-		row << std::fixed << std::setprecision(4) << (double)(now - s_startNs) / 1e9;
-
-		row << ',';
-		if (packet->containsSampleTimeFine())
-			row << packet->sampleTimeFine();
-
-		row << std::setprecision(2);
-		if (packet->containsOrientation())
-		{
-			XsEuler e = packet->orientationEuler();
-			row << ',' << e.roll() << ',' << e.pitch() << ',' << e.yaw();
-		}
-		else
-			row << ",,,";
-
-		appendVector(row, packet->containsCalibratedAcceleration() ? packet->calibratedAcceleration() : XsVector(), 2);
-		// Rate of turn is in rad/s, so it needs an extra digit to stay meaningful.
-		appendVector(row, packet->containsCalibratedGyroscopeData() ? packet->calibratedGyroscopeData() : XsVector(), 3);
-		appendVector(row, packet->containsCalibratedMagneticField() ? packet->calibratedMagneticField() : XsVector(), 2);
-
-		row << ',';
-		if (packet->containsStatus())
-			row << packet->status();
-
-		{
-			std::lock_guard<std::mutex> lock(m_mutex);
-			m_rows.push_back(row.str());
-		}
-
-		// Report once what the packets actually carry: a device can accept an output
-		// configuration and still send packets without the requested data. Sampled a
-		// few packets in, because the very first ones can still lack orientation.
-		if (n == 10)
-		{
-			std::string contents;
-			if (packet->containsOrientation()) contents += " orientation";
-			if (packet->containsCalibratedGyroscopeData()) contents += " gyro";
-			if (packet->containsCalibratedAcceleration()) contents += " acceleration";
-			if (packet->containsCalibratedMagneticField()) contents += " magneticfield";
-			if (packet->containsStatus()) contents += " status";
-			if (contents.empty())
-				log("WARNING: packets contain no measurement data - check the output configuration.");
-			else
-				log("Packet contents:" + contents);
-		}
-	}
-
-	// Reported by XDA for device error messages and for I/O failures such as
-	// XRV_UNEXPECTED_DISCONNECT when the sensor is physically unplugged.
-	void onError(XsDevice*, XsResultValue error) override
-	{
-		m_lastError.store((int)error, std::memory_order_relaxed);
-		log(std::string("ERROR: ") + resultText(error));
-		if (isConnectionError(error))
-		{
-			m_disconnected.store(true, std::memory_order_relaxed);
-			log("Sensor connection lost.");
-		}
-	}
-
-	// Fires when XDA notices the device came or went; a USB/serial unplug ends
-	// up here as XCS_Disconnected.
-	void onConnectivityChanged(XsDevice*, XsConnectivityState newState) override
-	{
-		log(std::string("Connectivity: ") + XsConnectivityState_toString(newState));
-		if (newState == XCS_Disconnected || newState == XCS_Rejected || newState == XCS_WirelessOutOfRange)
-		{
-			m_disconnected.store(true, std::memory_order_relaxed);
-			log("Sensor connection lost.");
-		}
-	}
-
-	void onDeviceStateChanged(XsDevice*, XsDeviceState newState, XsDeviceState oldState) override
-	{
-		log(std::string("Device state: ") + XsDeviceState_toString(oldState)
-			+ " -> " + XsDeviceState_toString(newState));
-	}
-
-	// Reported when XDA manages to reopen a port it had lost.
-	void onRestoreCommunication(const XsString* portName, XsResultValue result) override
-	{
-		log("Restore communication on " + portName->toStdString() + ": " + resultText(result));
-		if (result == XRV_OK)
-			m_disconnected.store(false, std::memory_order_relaxed);
-	}
-
-private:
-	// Writes ",x,y,z" with the given number of decimals, or ",,," for an empty
-	// (absent) vector.
-	static void appendVector(std::ostringstream& row, XsVector const& v, int decimals)
-	{
-		if (v.size() < 3)
-			row << ",,,";
-		else
-			row << std::setprecision(decimals)
-				<< ',' << v[0] << ',' << v[1] << ',' << v[2];
-	}
-
-	void log(std::string const& line)
-	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		m_log.push_back(line);
-	}
-
-	std::atomic<uint64_t> m_packets{0};
-	std::atomic<uint64_t> m_lastPacketNs{0};
-	std::atomic<bool> m_disconnected{false};
-	std::atomic<int> m_lastError{(int)XRV_OK};
-	std::mutex m_mutex;
-	std::vector<std::string> m_log;
-	std::vector<std::string> m_rows;
-};
 
 static volatile sig_atomic_t s_running = 1;
 static void onSigint(int) { s_running = 0; }
@@ -237,6 +28,9 @@ static void onSigint(int) { s_running = 0; }
 int main(int argc, char** argv)
 {
 	signal(SIGINT, onSigint);
+
+	TeeLogger logger;
+	std::cout << "Logging to " << logger.fileName() << std::endl;
 
 	// Output rate in Hz for every configured data type.
 	uint16_t outputRate = 100;
@@ -296,6 +90,7 @@ int main(int argc, char** argv)
 	}
 
 	DeviceMonitor monitor;
+	monitor.setCsvEnabled(true);
 	device->addCallbackHandler(&monitor);
 
 	// The output configuration can only be written while in config mode.
@@ -355,8 +150,11 @@ int main(int argc, char** argv)
 	std::cout << DeviceMonitor::csvHeader() << std::endl;
 
 	const uint64_t stallTimeout = 2000000000ull;	// warn if no packet for 2 seconds
+	const uint64_t probeTimeout = 5000000000ull;	// then ask the device itself at 5 seconds
+	const std::string portName = portInfo.portName().toStdString();
 	uint64_t lastSeenPacketNs = nowNs();
 	bool stalled = false;
+	bool probed = false;
 	bool lostConnection = false;
 
 	while (s_running)
@@ -378,27 +176,71 @@ int main(int argc, char** argv)
 			break;
 		}
 
-		uint64_t now = nowNs();
-
 		// Backstop for transports that stop delivering data without reporting an
 		// error: no packets for a while means something is wrong with the link.
+		//
+		// Read the packet timestamp before the current time, and never subtract the
+		// other way around: the data thread can stamp a packet in between the two
+		// reads, and an unsigned underflow there would look like a stall of 2^64 ns.
 		uint64_t packetNs = monitor.lastPacketNs();
 		if (packetNs != 0)
 			lastSeenPacketNs = packetNs;
-		if (now - lastSeenPacketNs > stallTimeout)
+		uint64_t now = nowNs();
+		uint64_t silence = now > lastSeenPacketNs ? now - lastSeenPacketNs : 0;
+
+		if (silence > stallTimeout)
 		{
 			if (!stalled)
 			{
 				stalled = true;
 				std::cout << std::fixed << std::setprecision(3)
 						  << "[" << uptime() << "s] WARNING: no data for "
-						  << (double)(now - lastSeenPacketNs) / 1e9
-						  << " s - sensor may be disconnected." << std::endl;
+						  << (double)silence / 1e9
+						  << " s - checking the link..." << std::endl;
+			}
+
+			// First definitive answer: an unplugged USB sensor takes its port node
+			// with it.
+			if (!portExists(portName))
+			{
+				monitor.markDisconnected("CONFIRMED: " + portName
+										 + " no longer exists - the sensor is unplugged.");
+				continue;	// handled by the disconnected() check at the top of the loop
+			}
+
+			// The port is still there, so the sensor may be plugged in but mute (cable
+			// to the sensor pulled, power lost, firmware wedged). Ask it directly:
+			// gotoConfig is a command that has to be acknowledged, so a failure here
+			// means the device is not answering at all.
+			if (!probed && silence > probeTimeout)
+			{
+				probed = true;
+				std::cout << std::fixed << std::setprecision(3)
+						  << "[" << uptime() << "s] Port still present, asking the device..." << std::endl;
+
+				if (!device->gotoConfig())
+				{
+					monitor.markDisconnected("CONFIRMED: the device does not answer commands: "
+											 + resultText(device->lastResult()));
+					continue;
+				}
+
+				std::cout << std::fixed << std::setprecision(3)
+						  << "[" << uptime() << "s] Device still answers commands - "
+						  << "it stopped streaming, restarting measurement." << std::endl;
+				if (!device->gotoMeasurement())
+				{
+					monitor.markDisconnected("CONFIRMED: could not restart measurement: "
+											 + resultText(device->lastResult()));
+					continue;
+				}
+				lastSeenPacketNs = nowNs();
 			}
 		}
 		else if (stalled)
 		{
 			stalled = false;
+			probed = false;
 			std::cout << std::fixed << std::setprecision(3)
 					  << "[" << uptime() << "s] Data flow resumed." << std::endl;
 		}

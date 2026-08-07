@@ -39,21 +39,29 @@ link_directories(
     ${CMAKE_SOURCE_DIR}/xspublic/xstypes
 )
 
-# Add the executable
+# Add the executables
 add_executable(
     mti_example
     main.cpp
 )
 
-# Make sure mti_example depends on xspublic build
+add_executable(
+    config_measure_cycling_test
+    config_measure_cycling_test.cpp
+)
+
+# Make sure both depend on the xspublic build
 add_dependencies(mti_example xspublic)
+add_dependencies(config_measure_cycling_test xspublic)
 
 # Link the required libraries
-target_link_libraries(
-    mti_example
-    xscontroller
-    xscommon
-    xstypes
-    pthread
-    dl
-)
+foreach(target mti_example config_measure_cycling_test)
+    target_link_libraries(
+        ${target}
+        xscontroller
+        xscommon
+        xstypes
+        pthread
+        dl
+    )
+endforeach()
